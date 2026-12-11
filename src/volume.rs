@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -72,11 +71,7 @@ fn busy() -> Error {
         "Volume has active or uncertain attachments",
     )
 }
-fn sync(path: &Path) -> Result<()> {
-    File::open(path)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| failed("Cannot sync durable volume catalog"))
-}
+const SYNC_FAILED: &str = "Cannot sync durable volume catalog";
 impl Catalog {
     pub fn open(w: &Worker) -> Result<Self> {
         let root = w.volume_root.clone().ok_or_else(|| missing("Managed volumes require a protected persistent volume_root with bounded filesystem slots"))?;
@@ -110,7 +105,7 @@ impl Catalog {
             }
             trusted_path(&path, true)?;
         }
-        sync(&root)?;
+        linux::sync_dir(&root).map_err(|_| failed(SYNC_FAILED))?;
         let mut entries = BTreeMap::new();
         for file in
             fs::read_dir(root.join("catalog")).map_err(|_| failed("Cannot read volume catalog"))?
@@ -167,20 +162,14 @@ impl Catalog {
         let dir = self.root.join("catalog");
         let path = dir.join(&entry.id);
         if create {
-            let mut f = linux::create(&path)?;
-            f.write_all(&bytes)
-                .and_then(|_| f.sync_all())
-                .map_err(|_| failed("Cannot commit volume catalog"))?;
+            linux::write_new(&path, &bytes, failed("Cannot commit volume catalog"))?;
         } else {
             // Atomic replacement. An interrupted write retains the old conservative journal.
             let tmp = dir.join(random_id("pending_")?);
-            let mut f = linux::create(&tmp)?;
-            f.write_all(&bytes)
-                .and_then(|_| f.sync_all())
-                .map_err(|_| failed("Cannot commit attachment journal"))?;
+            linux::write_new(&tmp, &bytes, failed("Cannot commit attachment journal"))?;
             fs::rename(&tmp, path).map_err(|_| failed("Cannot commit attachment journal"))?;
         }
-        sync(&dir)
+        linux::sync_dir(&dir).map_err(|_| failed(SYNC_FAILED))
     }
     pub fn metadata(&self, m: &Manifest, name: &str) -> Value {
         match self.find(m, name) {
@@ -264,8 +253,8 @@ impl Catalog {
         fs::set_permissions(&data, fs::Permissions::from_mode(0o700))
             .map_err(|_| failed("Cannot initialize volume ownership"))?;
         // A single container UID/GID maps to the supervisor's OS identity; never recursive chown.
-        sync(&data)?;
-        sync(data.parent().expect("slot"))?;
+        linux::sync_dir(&data).map_err(|_| failed(SYNC_FAILED))?;
+        linux::sync_dir(data.parent().expect("slot")).map_err(|_| failed(SYNC_FAILED))?;
         let metadata =
             fs::symlink_metadata(&data).map_err(|_| failed("Cannot inspect initialized volume"))?;
         entry.identity = Some((metadata.dev(), metadata.ino()));
@@ -421,10 +410,10 @@ impl Catalog {
             }
             fs::remove_dir_all(&data).map_err(|_| failed("Cannot remove volume data"))?;
         }
-        sync(&path)?;
+        linux::sync_dir(&path).map_err(|_| failed(SYNC_FAILED))?;
         fs::remove_file(self.root.join("catalog").join(&e.id))
             .map_err(|_| failed("Cannot remove catalog entry"))?;
-        sync(&self.root.join("catalog"))?;
+        linux::sync_dir(&self.root.join("catalog")).map_err(|_| failed(SYNC_FAILED))?;
         self.entries.remove(&e.id);
         self.poisoned = false;
         Ok(json!({"id":e.id,"name":name,"removed":true}))

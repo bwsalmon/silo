@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::Read,
+    io::{Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -51,6 +51,19 @@ pub fn create(path: &Path) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|_| unavailable())
+}
+/// Create-only (0600, O_NOFOLLOW) write of `bytes`, fsynced before return.
+/// An open failure is `unavailable()` (as `create`); a write/fsync failure is `on_write`.
+/// Does not fsync the parent directory: callers needing a durable create call `sync_dir`.
+pub fn write_new(path: &Path, bytes: &[u8], on_write: Error) -> Result<()> {
+    let mut f = create(path)?;
+    f.write_all(bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| on_write)
+}
+/// fsync a directory so a create/rename in it is durable.
+pub fn sync_dir(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
 }
 pub fn read_private(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let f = OpenOptions::new()
