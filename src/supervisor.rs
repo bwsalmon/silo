@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
-    io::Write,
     net::TcpListener,
     path::{Path, PathBuf},
     thread,
@@ -269,13 +268,9 @@ impl Supervisor {
                     }
                 } else {
                     // Create-only persistence under the process lock. A partial write fails closed on restart.
-                    let mut file = linux::create(&self.root.join("policy.json"))?;
-                    file.write_all(&manifest.canonical())
-                        .and_then(|_| file.sync_all())
-                        .map_err(|_| unavailable())?;
-                    fs::File::open(&self.root)
-                        .and_then(|f| f.sync_all())
-                        .map_err(|_| unavailable())?;
+                    let policy = self.root.join("policy.json");
+                    linux::write_new(&policy, &manifest.canonical(), unavailable())?;
+                    linux::sync_dir(&self.root).map_err(|_| unavailable())?;
                     self.policy = Some(*manifest);
                 }
                 if !no_start {
@@ -745,12 +740,9 @@ pub fn serve(root: &Path, operator: Secret) -> Result<()> {
         server_key: Secret(crate::auth::random_id("")?),
     };
     let endpoint = root.join("endpoint.json");
-    let mut file = linux::create(&endpoint)?; // Refuse stale endpoints; never reattach after loss.
-    file.write_all(&zeroize::Zeroizing::new(
-        serde_json::to_vec(&identity).map_err(|_| unavailable())?,
-    ))
-    .and_then(|_| file.sync_all())
-    .map_err(|_| unavailable())?;
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&identity).map_err(|_| unavailable())?);
+    // Create-only refuses stale endpoints; never reattached after loss, so no dir fsync.
+    linux::write_new(&endpoint, &bytes, unavailable())?;
     while !supervisor.shutdown {
         supervisor.tick(now());
         match listener.accept() {
