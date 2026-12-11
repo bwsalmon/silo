@@ -22,7 +22,9 @@ binary provide kernel privileges.
 Use an isolated **Debian 12 amd64** builder. CI uses the immutable builder image
 digest in `packaging/inputs.lock.json`; this describes a build environment,
 not a Docker interface in Silo. The complete compiler/header/tool dependency
-closure is version- and SHA-256-pinned in `packaging/builder.lock.json`.
+closure is version- and SHA-256-pinned in `packaging/builder.lock.json`,
+fetched from timestamped snapshot.debian.org URLs because deb.debian.org drops
+superseded packages from its pool after point and security releases.
 The build verifies installed compiler, interpreter, library, header and
 pkg-config payloads against those verified Debian archives. Documentation,
 translations and local machine configuration are not compilation inputs.
