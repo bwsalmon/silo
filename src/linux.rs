@@ -18,6 +18,17 @@ pub fn uid() -> u32 {
     // SAFETY: getuid has no preconditions.
     unsafe { libc::getuid() }
 }
+/// Whether an ancestor directory of a trusted path cannot be used by an untrusted user to
+/// rename or replace the entries beneath it: a directory owned by root or the supervisor user,
+/// never group/world-writable unless it is root-owned and sticky (such as `/tmp`).
+pub fn trusted_ancestor(m: &fs::Metadata) -> bool {
+    ancestor_trusted(m.is_dir(), m.uid(), m.mode(), uid())
+}
+fn ancestor_trusted(is_dir: bool, owner: u32, mode: u32, me: u32) -> bool {
+    is_dir
+        && (owner == 0 || owner == me)
+        && (mode & 0o022 == 0 || (mode & 0o1000 != 0 && owner == 0))
+}
 pub fn private_dir(path: &Path) -> Result<PathBuf> {
     let canonical = fs::canonicalize(path).map_err(|_| unavailable())?;
     let m = fs::symlink_metadata(path).map_err(|_| unavailable())?;
@@ -31,10 +42,7 @@ pub fn private_dir(path: &Path) -> Result<PathBuf> {
     }
     for parent in path.ancestors().skip(1) {
         let m = fs::symlink_metadata(parent).map_err(|_| unavailable())?;
-        if !m.is_dir()
-            || (m.uid() != 0 && m.uid() != uid())
-            || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0)
-        {
+        if !trusted_ancestor(&m) {
             return Err(Error::new(
                 Code::UnsupportedWorker,
                 "Control directory ancestors must have trusted owners and prevent untrusted rename",
@@ -139,4 +147,40 @@ pub fn operator_manifest(path: &Path) -> Result<Vec<u8>> {
     // This path is used locally by validate/up only and never sent to the supervisor.
     let file = File::open(path).map_err(|_| crate::error::manifest())?;
     read_bounded(file, MAX_DOCUMENT).map_err(|_| crate::error::manifest())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const DIR: u32 = libc::S_IFDIR;
+    const FILE: u32 = libc::S_IFREG;
+
+    #[test]
+    fn trusted_ancestor_rule() {
+        // Root-owned sticky world-writable (/tmp, /var/tmp) is safe against rename.
+        assert!(ancestor_trusted(true, 0, DIR | 0o1777, 1000));
+        assert!(ancestor_trusted(true, 1000, DIR | 0o755, 1000));
+        assert!(ancestor_trusted(true, 0, DIR | 0o755, 1000));
+        // Sticky but writable and not root-owned: its owner can rename entries.
+        assert!(!ancestor_trusted(true, 1000, DIR | 0o1777, 1000));
+        assert!(!ancestor_trusted(true, 1000, DIR | 0o1770, 1000));
+        // Group-writable without sticky, even root-owned.
+        assert!(!ancestor_trusted(true, 0, DIR | 0o775, 1000));
+        assert!(!ancestor_trusted(true, 1000, DIR | 0o757, 1000));
+        // Untrusted owner and non-directory ancestors.
+        assert!(!ancestor_trusted(true, 4242, DIR | 0o755, 1000));
+        assert!(!ancestor_trusted(false, 0, FILE | 0o644, 1000));
+    }
+
+    #[test]
+    fn trusted_ancestor_reads_metadata() {
+        let dir = std::env::temp_dir().join(format!("silo-ancestor-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("f");
+        fs::write(&file, b"").unwrap();
+        fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(trusted_ancestor(&fs::symlink_metadata(&dir).unwrap()));
+        assert!(!trusted_ancestor(&fs::symlink_metadata(&file).unwrap()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

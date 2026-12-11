@@ -47,11 +47,14 @@ pub fn trusted_path(path: &Path, private: bool) -> Result<()> {
     }
     for (index, p) in path.ancestors().enumerate() {
         let m = fs::symlink_metadata(p).map_err(|_| missing("Worker path is unavailable"))?;
-        if (m.uid() != 0 && m.uid() != linux::uid())
-            || m.mode() & 0o022 != 0
-                && (index == 0 || !m.is_dir() || m.uid() != 0 || m.mode() & 0o1000 == 0)
-            || index == 0 && private && (m.uid() != linux::uid() || m.mode() & 0o077 != 0)
-        {
+        let trusted = if index == 0 {
+            (m.uid() == 0 || m.uid() == linux::uid())
+                && m.mode() & 0o022 == 0
+                && (!private || (m.uid() == linux::uid() && m.mode() & 0o077 == 0))
+        } else {
+            linux::trusted_ancestor(&m)
+        };
+        if !trusted {
             return Err(missing(
                 "Worker paths require trusted owners and protected permissions",
             ));
